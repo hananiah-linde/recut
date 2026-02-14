@@ -1,0 +1,246 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# recut — Remove silent segments from screen recordings
+# Usage: recut <input.mp4> [output.mp4] [options]
+
+VERSION="1.0.0"
+
+# Defaults
+THRESHOLD="-30dB"
+DURATION="0.5"
+PADDING="0.15"
+DRY_RUN=false
+
+usage() {
+    cat <<EOF
+recut v${VERSION} — Remove silent segments from video files
+
+Usage: recut <input> [output] [options]
+
+If no output filename is given, defaults to <input>_recut.<ext>.
+
+Options:
+  -t, --threshold <dB>      Silence threshold (default: -30dB)
+  -d, --duration <seconds>   Min silence duration (default: 0.5)
+  -p, --padding <seconds>    Padding around cuts (default: 0.15)
+      --dry-run              Show detected segments without cutting
+  -h, --help                 Show this help
+      --version              Show version
+EOF
+}
+
+die() {
+    echo "recut: error: $*" >&2
+    exit 1
+}
+
+# --- Argument parsing ---
+INPUT=""
+OUTPUT=""
+POSITIONAL=()
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -t|--threshold)
+            THRESHOLD="$2"; shift 2 ;;
+        -d|--duration)
+            DURATION="$2"; shift 2 ;;
+        -p|--padding)
+            PADDING="$2"; shift 2 ;;
+        --dry-run)
+            DRY_RUN=true; shift ;;
+        -h|--help)
+            usage; exit 0 ;;
+        --version)
+            echo "recut v${VERSION}"; exit 0 ;;
+        -*)
+            die "unknown option: $1" ;;
+        *)
+            POSITIONAL+=("$1"); shift ;;
+    esac
+done
+
+if [[ ${#POSITIONAL[@]} -lt 1 ]]; then
+    usage
+    exit 1
+fi
+
+INPUT="${POSITIONAL[0]}"
+if [[ ${#POSITIONAL[@]} -ge 2 ]]; then
+    OUTPUT="${POSITIONAL[1]}"
+else
+    ext="${INPUT##*.}"
+    base="${INPUT%.*}"
+    OUTPUT="${base}_recut.${ext}"
+fi
+
+# --- Validation ---
+command -v ffmpeg  >/dev/null 2>&1 || die "ffmpeg not found — install it first"
+command -v ffprobe >/dev/null 2>&1 || die "ffprobe not found — install it first"
+[[ -f "$INPUT" ]] || die "input file not found: $INPUT"
+
+# --- Get total duration ---
+TOTAL_DURATION=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$INPUT")
+[[ -n "$TOTAL_DURATION" ]] || die "could not determine duration of $INPUT"
+
+echo "Input:     $INPUT"
+echo "Duration:  ${TOTAL_DURATION}s"
+echo "Threshold: $THRESHOLD | Min silence: ${DURATION}s | Padding: ${PADDING}s"
+echo ""
+
+# --- Phase 1: Detect silence ---
+echo "Detecting silence..."
+
+SILENCE_LOG=$(ffmpeg -i "$INPUT" -af "silencedetect=noise=${THRESHOLD}:d=${DURATION}" -f null - 2>&1)
+
+# Parse silence_start and silence_end pairs
+SILENCE_STARTS=()
+SILENCE_ENDS=()
+
+while IFS= read -r line; do
+    if [[ "$line" =~ silence_start:\ ([0-9.e+-]+) ]]; then
+        SILENCE_STARTS+=("${BASH_REMATCH[1]}")
+    fi
+    if [[ "$line" =~ silence_end:\ ([0-9.e+-]+) ]]; then
+        SILENCE_ENDS+=("${BASH_REMATCH[1]}")
+    fi
+done <<< "$SILENCE_LOG"
+
+NUM_SILENCES=${#SILENCE_STARTS[@]}
+
+# Handle case where silence extends to end of file (no final silence_end)
+if [[ ${#SILENCE_STARTS[@]} -gt ${#SILENCE_ENDS[@]} ]]; then
+    SILENCE_ENDS+=("$TOTAL_DURATION")
+fi
+
+echo "Found $NUM_SILENCES silent segment(s)"
+echo ""
+
+if [[ $NUM_SILENCES -eq 0 ]]; then
+    echo "No silence detected — nothing to do."
+    exit 0
+fi
+
+# --- Compute speech segments (invert silence ranges) ---
+# Speech segments are the gaps between silence ranges, plus leading/trailing non-silence
+SPEECH_STARTS=()
+SPEECH_ENDS=()
+
+# Use awk for float arithmetic
+add() { awk "BEGIN{printf \"%.4f\", $1 + $2}"; }
+sub() { awk "BEGIN{printf \"%.4f\", $1 - $2}"; }
+max() { awk "BEGIN{printf \"%.4f\", ($1 > $2) ? $1 : $2}"; }
+min() { awk "BEGIN{printf \"%.4f\", ($1 < $2) ? $1 : $2}"; }
+gt()  { awk "BEGIN{exit !($1 > $2)}"; }
+
+# Leading speech: from 0 to first silence start (with padding)
+first_silence_start="${SILENCE_STARTS[0]}"
+leading_end=$(sub "$first_silence_start" "$PADDING")
+# Clamp to >= 0
+leading_end=$(max "$leading_end" "0")
+
+if gt "$leading_end" "0.01"; then
+    SPEECH_STARTS+=("0")
+    SPEECH_ENDS+=("$first_silence_start")
+fi
+
+# Middle segments: between consecutive silences
+for (( i=0; i < NUM_SILENCES - 1; i++ )); do
+    seg_start="${SILENCE_ENDS[$i]}"
+    seg_end="${SILENCE_STARTS[$((i+1))]}"
+
+    # Apply padding: push start earlier, push end later (into silence region)
+    padded_start=$(sub "$seg_start" "$PADDING")
+    padded_end=$(add "$seg_end" "$PADDING")
+
+    # Clamp
+    padded_start=$(max "$padded_start" "0")
+    padded_end=$(min "$padded_end" "$TOTAL_DURATION")
+
+    # Only keep if segment has positive length
+    if gt "$padded_end" "$padded_start"; then
+        SPEECH_STARTS+=("$padded_start")
+        SPEECH_ENDS+=("$padded_end")
+    fi
+done
+
+# Trailing speech: from last silence end to total duration
+last_silence_end="${SILENCE_ENDS[$((NUM_SILENCES-1))]}"
+trailing_start=$(add "$last_silence_end" "$PADDING")
+trailing_start=$(min "$trailing_start" "$TOTAL_DURATION")
+
+if gt "$TOTAL_DURATION" "$trailing_start"; then
+    SPEECH_STARTS+=("$last_silence_end")
+    SPEECH_ENDS+=("$TOTAL_DURATION")
+fi
+
+NUM_SEGMENTS=${#SPEECH_STARTS[@]}
+
+echo "Speech segments to keep: $NUM_SEGMENTS"
+for (( i=0; i < NUM_SEGMENTS; i++ )); do
+    echo "  [$((i+1))] ${SPEECH_STARTS[$i]}s → ${SPEECH_ENDS[$i]}s"
+done
+echo ""
+
+if [[ $NUM_SEGMENTS -eq 0 ]]; then
+    echo "No speech segments found — the entire file appears to be silent."
+    exit 0
+fi
+
+# --- Dry run: stop here ---
+if $DRY_RUN; then
+    # Calculate estimated output duration
+    total_kept=$(awk "BEGIN{s=0; $(for (( i=0; i<NUM_SEGMENTS; i++ )); do echo "s+=${SPEECH_ENDS[$i]}-${SPEECH_STARTS[$i]};"; done) printf \"%.2f\", s}")
+    saved=$(awk "BEGIN{printf \"%.2f\", $TOTAL_DURATION - $total_kept}")
+    echo "Dry run — no files modified."
+    echo "Estimated output: ${total_kept}s (saving ${saved}s)"
+    exit 0
+fi
+
+# --- Phase 2: Cut and concatenate ---
+TMPDIR_WORK=$(mktemp -d)
+trap 'rm -rf "$TMPDIR_WORK"' EXIT
+
+echo "Extracting segments..."
+
+CONCAT_LIST="$TMPDIR_WORK/concat.txt"
+> "$CONCAT_LIST"
+
+for (( i=0; i < NUM_SEGMENTS; i++ )); do
+    seg_file="$TMPDIR_WORK/seg_$(printf '%04d' $i).mp4"
+    start="${SPEECH_STARTS[$i]}"
+    end="${SPEECH_ENDS[$i]}"
+
+    ffmpeg -nostdin -y -loglevel error \
+        -ss "$start" -to "$end" \
+        -i "$INPUT" \
+        -c copy \
+        -avoid_negative_ts make_zero \
+        "$seg_file"
+
+    echo "file '$seg_file'" >> "$CONCAT_LIST"
+    echo "  Segment $((i+1))/$NUM_SEGMENTS done"
+done
+
+echo ""
+echo "Concatenating..."
+
+ffmpeg -nostdin -y -loglevel error \
+    -f concat -safe 0 \
+    -i "$CONCAT_LIST" \
+    -c copy \
+    "$OUTPUT"
+
+# --- Report ---
+OUTPUT_DURATION=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$OUTPUT")
+
+saved=$(awk "BEGIN{printf \"%.2f\", $TOTAL_DURATION - $OUTPUT_DURATION}")
+pct=$(awk "BEGIN{printf \"%.1f\", ($TOTAL_DURATION - $OUTPUT_DURATION) / $TOTAL_DURATION * 100}")
+
+echo ""
+echo "Done!"
+echo "Output:    $OUTPUT"
+echo "Original:  ${TOTAL_DURATION}s"
+echo "Result:    ${OUTPUT_DURATION}s"
+echo "Saved:     ${saved}s (${pct}%)"
